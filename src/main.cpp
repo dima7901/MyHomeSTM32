@@ -13,8 +13,8 @@ bool bme280_present = false;
 
 //======= Параметры системы =============================//
 
-uint8_t settemp = 20;
-uint8_t settemp1 = 20;
+uint8_t settemp = 25;
+uint8_t settemp1 = 25;
 uint8_t settemp_st_ok,settemp1_st_ok;
 //======= Переменные ESP8266 ============================//
 
@@ -25,19 +25,24 @@ float bmeT, bmeH, bmeP;
 float antT, antH;
 float bmeT1, bmeH1, bmeP1;
 
-//======================================================//
+//================ Переменные для опроса БМЕ280 =====================//
 
 unsigned long lastRPUpdate = 0;
 const unsigned long RP_INTERVAL = 1500;
 unsigned long lastBME280Check = 0;
 const unsigned long BME280_CHECK_INTERVAL = 180000; // 3 минуты
 
+//======= Переменные для опроса AHT20 ===================//
+
+static unsigned long lastAHT20Read = 0;
+const unsigned long AHT20_READ_INTERVAL = 10000; // 10 сек
+const unsigned long AHT20_RETRY_COOLDOWN = 180000; // 3 минуты
+
 //======= Переменные для реконнекта датчиков =======================//
 bool bme280NeedsReconnect = false;
 unsigned long bme280ReconnectTime = 0;
 
-bool aht20NeedsReconnect = false;
-unsigned long aht20ReconnectTime = 0;
+
 
 //========= Пины управления реле =======================//
 
@@ -66,6 +71,7 @@ float flowRate = 0;
 float flowRateMinute = 0;
 float totalLiters = 0;
 bool waterFlowFlag = false;
+
 //==================================================================//
 
 bool settemp_ack_received = false;
@@ -80,18 +86,16 @@ const unsigned long sendInterval = 10;
 
 //========== Назначение пинов для UART =============================//
 
-//#define UART_ESP_TX_PIN PA9
-//#define UART_ESP_RX_PIN PA10
 #define UART_NEXTION_TX_PIN PA2
 #define UART_NEXTION_RX_PIN PA3
-#define led PC13
+#define led PB1
+
 //=========== Объявление UART-портов ===============================//
 
-//SoftwareSerial UART_ESP(UART_ESP_RX_PIN, UART_ESP_TX_PIN);    // RX, TX
 SoftwareSerial UART_NEXTION(UART_NEXTION_RX_PIN, UART_NEXTION_TX_PIN);    // RX, TX
 
 // Добавляем после объявления переменных, перед функциями
-const char* stm32FirmwareVersion = "1.0.2";
+const char* stm32FirmwareVersion = "1.0.1";
 
 //===== Функция для отправки строки на Nextion =====================//
 void NEXTION_SendString(const char *ID, const char *string) {
@@ -159,8 +163,8 @@ void ESP_SendNum(const char *obj, int32_t num) {
 void ESP_SendCommand(const char *string) {
     if (string != NULL) {
         Serial.print(string);
-        Serial.write('\r');  // 0x0D - carriage return
-        Serial.write('\n');  // 0x0A - line feed
+        Serial.write('\r');  
+        Serial.write('\n');  
     }
 }
 
@@ -179,8 +183,6 @@ void pulseFlag() {
 //==============Отправка данных в Nextion ==========================//
 
 void sendUARTData() {
-    // Отправка версии прошивки
-    
     
     // Отправка данных на Nextion
     NEXTION_SendNum("antT", antT);
@@ -192,7 +194,7 @@ void sendUARTData() {
     NEXTION_SendNum("totalLiters", totalLiters);
 
     // Отправка состояния реле на Nextion
-   // NEXTION_SendRelayState("bath", digitalRead(relayBath));
+    //NEXTION_SendRelayState("bath", digitalRead(relayBath));
     //NEXTION_SendRelayState("rest", digitalRead(relayRest));
     //NEXTION_SendRelayState("pump", digitalRead(relayPump));
     //NEXTION_SendRelayState("drain", digitalRead(relayDrain));
@@ -200,18 +202,13 @@ void sendUARTData() {
     // Отправка данных на ESP
  
       ESP_SendNum("antT", antT);
-      delay(15);
       ESP_SendNum("antH", antH);
-      delay(15);
       ESP_SendNum("bmeT1", bmeT1);
-      delay(15);
       ESP_SendNum("bmeH1", bmeH1);
-      delay(15);
       ESP_SendNum("bmeP1", bmeP1);
-      delay(15);
       ESP_SendNum("totalLiters", totalLiters);
-      delay(15);
       ESP_SendString("stm32ver", stm32FirmwareVersion);
+      ESP_SendCommand("STM32_Status_ok"); 
   
        
     // Отправка состояния реле на ESP
@@ -243,7 +240,7 @@ void readUARTDataESP() {
                 char *command = strtok(buffer, "\r\n");
                 while (command != NULL) {
                     // Обработка установки температуры для ванной: "settemp=XX"
-                    if (strcmp(command, "") != 0) {  // если не (9600);                        // Исправлено: убрана возможная опечатка "bsettemp="
+                    if (strcmp(command, "") != 0) {  // если не (9600);                        
                         if (strstr(command, "settemp=")) {
                            NEXTION_SendCommand("page 3");
                             uint8_t newSetTemp = (uint8_t)atoi(command + 8);
@@ -279,7 +276,6 @@ void readUARTDataESP() {
                                 settemp1_ack_received = true;
                             }
                         }
-                        // Обработка других команд, например, bmeT, bmeH, bmeP
                         else if (strstr(command, "bmeT=")) {
                             bmeT = atoi(command + 5);
                             NEXTION_SendNum("bmeT", bmeT);
@@ -375,34 +371,27 @@ void setup() {
   // Назначение пинов для UART
   pinMode(led, OUTPUT);
   Serial.begin(115200);
-  //Serial.println("Starting setup...");
-
-  // Инициализация UART для ESP
-  //UART_ESP.begin(9600);
-  //Serial.println("UART_ESP initialized");
 
   // Инициализация UART для Nextion
   UART_NEXTION.begin(9600);
-  //Serial.println("UART_NEXTION initialized");
+
 
 //========== Инициализация Датчиков и I2C =================//
-  Wire.begin(PB7, PB6, 40000); // Явное указание пинов SDA и SCL
-  //Serial.println("I2C initialized");
+  Wire.begin(PB7, PB6); // SDA, SCL
+  
 
-  // Проверка наличия AHT20
-  if (!aht20.begin()) {
-    //Serial.println("Could not find AHT? Check wiring");
-  } else {
-    aht20_present = true;
-    //Serial.println("AHT10 or AHT20 found");
-  }
+ // Проверка наличия AHT20
+if (!aht20.begin()) {
+  aht20_present = false;
+  ESP_SendCommand("errorAHT20");
+} else {
+  aht20_present = true;
+}
 
   // Проверка наличия BME280
   if (!bme280.begin(0x76)) {
-    //Serial.println("Could not find BME280? Check wiring");
   } else {
     bme280_present = true;
-    //Serial.println("BME280 initialized");
   }
 
 //=========== Настройка пинов ===============================//
@@ -421,7 +410,7 @@ void setup() {
   digitalWrite(relayBath, LOW);   // Отопление в ванной выкл.
   digitalWrite(relayRest, LOW);   // Отопление в комнате выкл.
   digitalWrite(relayDrain, LOW);  // Клапан сброса закрыт
-  //Serial.println("Pins initialized");
+  
   
 //==========Прерывание для расходомеров ===========================//
 
@@ -429,9 +418,10 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(flowMeterFlag), pulseFlag, RISING);
 
 //========== Начальная инициализация переменных ====================//
-
-NEXTION_SendNum("settemp", settemp);
-NEXTION_SendNum("settemp1", settemp1);
+NEXTION_SendCommand("page 3");
+delay(10);
+NEXTION_SendNum("settemp",settemp);
+NEXTION_SendNum("settemp1",settemp1);
 ESP_SendString("stm32ver", stm32FirmwareVersion);
 
 }
@@ -440,64 +430,76 @@ ESP_SendString("stm32ver", stm32FirmwareVersion);
 //***************************************************************//
 
 void loop() {
-  digitalWrite(led, !digitalRead(led));
-  //Serial.println("Loop running...");
 
+   static unsigned long lastLedToggle = 0;
+  if (millis() - lastLedToggle >= 150) {
+    lastLedToggle = millis();
+    digitalWrite(led, !digitalRead(led));
+  }
 
-  // Чтение данных с датчиков
-// Проверка валидности данных AHT20
-if (aht20_present) {
+   // === НЕБЛОКИРУЮЩИЙ ОПРОС AHT20 С ПЕРЕИНИЦИАЛИЗАЦИЕЙ ===
+if (aht20_present && millis() - lastAHT20Read >= AHT20_READ_INTERVAL) {
+  lastAHT20Read = millis();
+
   sensors_event_t h, t;
-  aht20.getEvent(&h, &t);
-  if (isnan(t.temperature) || isnan(h.relative_humidity)) {
-    Serial.println("❌ AHT20 данные некорректны, планирую реконнект");
-    NEXTION_SendCommand("errorAnt20");
-    aht20NeedsReconnect = true;
-    aht20ReconnectTime = millis() + 5000; // Через 5 секунд
-  } else {
+  aht20.getEvent(&h, &t); // блокирующий, но стабильный
+
+  if (!isnan(t.temperature) && !isnan(h.relative_humidity)) {
     antT = t.temperature;
     antH = h.relative_humidity;
   }
-} else {
-  // Если датчик не был инициализирован — попробуем реконнект по таймеру
-  if (aht20NeedsReconnect && millis() >= aht20ReconnectTime) {
-    aht20NeedsReconnect = false;
-    Serial.println("🔄 Пробую реконнект AHT20...");
-    aht20_present = aht20.begin();
-    if (aht20_present) {
-      Serial.println("✅ AHT20 восстановлен");
-    } else {
-      Serial.println("❌ AHT20 реконнект не удался");
-      aht20NeedsReconnect = true; // Повтор через 5 сек
-      aht20ReconnectTime = millis() + 5000;
-    }
-  }
 }
+
+
+  // === НЕБЛОКИРУЮЩИЙ ОПРОС BME280 С ПЕРЕИНИЦИАЛИЗАЦИЕЙ ===
   if (bme280_present) {
-    bmeT1 = bme280.readTemperature();
-    bmeH1 = bme280.readHumidity();
-    bmeP1 = bme280.readPressure() / 133.322; // Преобразование в мм рт. ст.
-  }
-  // В loop() после чтения датчиков:
-if (bme280_present && (millis() - lastBME280Check > BME280_CHECK_INTERVAL)) {
-    lastBME280Check = millis();
-    
-    // Проверяем валидность данных
-    if (isnan(bmeT1) || isnan(bmeH1) || isnan(bmeP1) || 
-        bmeT1 < -40 || bmeT1 > 85 || 
-        bmeH1 < 0 || bmeH1 > 100) {
-        Serial.println("❌ BME280 данные некорректны, планирую реконнект");
-        NEXTION_SendCommand("errorBME280");
+    // Проверяем, пришло ли время читать датчик
+    static unsigned long lastBMERead = 0;
+    if (millis() - lastBMERead >= 2000) { // Читаем каждые 2 секунды
+      lastBMERead = millis();
+      float temp = bme280.readTemperature();
+      float hum = bme280.readHumidity();
+      float pres = bme280.readPressure() / 133.322;
+
+      // Проверка валидности
+      if (isnan(temp) || isnan(hum) || isnan(pres) ||
+          temp < -40 || temp > 85 || hum < 0 || hum > 100) {
+        // Данные некорректны
+        //Serial.println("❌ BME280: данные некорректны, планирую реконнект");
+        bme280_present = false; // "отключаем" датчик
         bme280NeedsReconnect = true;
-        bme280ReconnectTime = millis() + 3000; // Через 3 секунды
+        bme280ReconnectTime = millis() + 180000; // 3 минуты
+        // Отправляем команду в ESP о сбое (опционально)
+        ESP_SendCommand("errorBME280");
+      } else {
+        // Данные валидны
+        bmeT1 = temp;
+        bmeH1 = hum;
+        bmeP1 = pres;
+      }
     }
-}
+  } else {
+    // Попытка реконнекта (если настало время)
+    if (bme280NeedsReconnect && millis() >= bme280ReconnectTime) {
+      bme280NeedsReconnect = false;
+      //Serial.println("🔄 Пробую реконнект BME280...");
+      bme280_present = bme280.begin(0x76) || bme280.begin(0x77);
+      if (bme280_present) {
+        //Serial.println("✅ BME280 восстановлен");
+      } else {
+        //Serial.println("❌ BME280 реконнект не удался");
+        bme280NeedsReconnect = true;
+        bme280ReconnectTime = millis() + 180000; // 3 минуты
+      }
+    }
+  }
+
 
 //============ Управление отоплением в ванной комнате =======//
 
   if (antT >= settemp) {
     digitalWrite(relayBath, LOW);
-  } else if (antT < settemp - 2) {
+  } else if (antT <= settemp - 2) {
     digitalWrite(relayBath, HIGH);
   }
 
@@ -505,7 +507,7 @@ if (bme280_present && (millis() - lastBME280Check > BME280_CHECK_INTERVAL)) {
 
   if (bmeT1 >= settemp1) {
     digitalWrite(relayRest, LOW);
-  } else if (bmeT1 < settemp1 - 2) {
+  } else if (bmeT1 <= settemp1 - 2) {
     digitalWrite(relayRest, HIGH);
   }
 
@@ -537,7 +539,7 @@ if (bme280_present && (millis() - lastBME280Check > BME280_CHECK_INTERVAL)) {
   }
        readUARTDataESP();  // Прием данных с ESP
        readUARTDataNEXT(); // Прием данных с Nextion
-       delay(100);
+       //delay(100);
 // Если подтверждение не получено (флаг false), повторяем отправку каждые 1000 мс
 if (!settemp_ack_received && millis() - lastSetTempSendTime >= 2000) {
     ESP_SendNum("settemp", settemp);
@@ -547,21 +549,5 @@ if (!settemp_ack_received && millis() - lastSetTempSendTime >= 2000) {
 if (!settemp1_ack_received && millis() - lastSetTemp1SendTime >= 2000) {
     ESP_SendNum("settemp1", settemp1);
     lastSetTemp1SendTime = millis();
-  }
-  // В loop() где-нибудь в конце:
-if (bme280NeedsReconnect && millis() >= bme280ReconnectTime) {
-    bme280NeedsReconnect = false;
-    Serial.println("🔄 Пробую реконнект BME280...");
-    
-    // Однократная попытка реконнекта
-    bme280_present = bme280.begin(0x76) || bme280.begin(0x77);
-    
-    if (bme280_present) {
-        Serial.println("✅ BME280 восстановлен");
-    } else {
-        Serial.println("❌ BME280 реконнект не удался");
-    }
- }
+  } 
 }
-
-
